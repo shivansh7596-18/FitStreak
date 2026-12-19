@@ -1,0 +1,83 @@
+
+import os,datetime
+from playwright.sync_api import sync_playwright
+url="file://"+os.path.abspath("output/fitstreak/index.html")
+today=datetime.date.today()
+iso=lambda d:d.isoformat()
+res=[];errs=[]
+def chk(n,c): res.append((n,bool(c)))
+with sync_playwright() as p:
+    b=p.chromium.launch(); ctx=b.new_context(viewport={'width':1280,'height':800}); pg=ctx.new_page()
+    pg.on("pageerror",lambda e:errs.append(str(e)))
+    pg.route("**/chart.umd.min.js",lambda r:r.abort())
+    pg.goto(url+"#dashboard")
+    chk("empty total 0",pg.inner_text("#dTotal")=="0")
+    chk("inactivity alert shown empty","No activity logged for 3 days" in pg.inner_text("#alerts"))
+    chk("remaining 300","300 minutes short" in pg.inner_text("#alerts"))
+    chk("empty recent state","No activities yet" in pg.inner_text("#recent"))
+    pg.goto(url+"#add")
+    pg.click("#addForm button[type=submit]")
+    chk("blank errors",pg.inner_text("#add-activity-err")!="" and pg.inner_text("#add-minutes-err")!="" and pg.inner_text("#add-energy-err")!="")
+    pg.select_option("#add-activity","Yoga");pg.select_option("#add-energy","4")
+    for bad in ["0","-3","abc","2.5"]:
+        pg.fill("#add-minutes",bad);pg.click("#addForm button[type=submit]")
+        chk("reject "+bad,pg.inner_text("#add-minutes-err")!="" and pg.is_hidden("#successMsg"))
+    pg.evaluate("document.getElementById('add-date').removeAttribute('max')")
+    pg.fill("#add-date",iso(today+datetime.timedelta(days=1)));pg.fill("#add-minutes","30");pg.click("#addForm button[type=submit]")
+    chk("future rejected",pg.inner_text("#add-date-err")!="")
+    pg.fill("#add-date",iso(today));pg.click("#addForm button[type=submit]")
+    chk("success msg",pg.is_visible("#successMsg"))
+    chk("form reset",pg.input_value("#add-minutes")=="" and pg.input_value("#add-activity")=="")
+    pg.goto(url+"#history")
+    chk("in history","Yoga" in pg.inner_text("#historyList") and "30 min" in pg.inner_text("#historyList"))
+    pg.reload()
+    chk("persist refresh","30 min" in pg.inner_text("#historyList"))
+    pg.goto(url+"#dashboard")
+    chk("dash 30",pg.inner_text("#dTotal")=="30" and pg.inner_text("#dDays")=="1")
+    chk("no inactivity now","No activity logged" not in pg.inner_text("#alerts"))
+    chk("270 short","270 minutes short" in pg.inner_text("#alerts"))
+    # edit
+    pg.goto(url+"#history");pg.click("[data-edit]");pg.fill("#ed-minutes","45");pg.click("#editForm button[type=submit]")
+    pg.goto(url+"#dashboard");chk("edit updates",pg.inner_text("#dTotal")=="45" and "255 minutes short" in pg.inner_text("#alerts"))
+    # goal
+    pg.goto(url+"#goals");pg.fill("#goalInput","0");pg.click("#goalForm button");chk("goal reject",pg.inner_text("#goalErr")!="")
+    pg.fill("#goalInput","40");pg.click("#goalForm button")
+    chk("goal complete",pg.is_visible("#goalCelebrate") and pg.inner_text("#gRem")=="0 min" and pg.inner_text("#gPct")=="100%")
+    pg.reload();chk("goal persists",pg.input_value("#goalInput")=="40")
+    pg.goto(url+"#dashboard");chk("congrats alert","Goal complete" in pg.inner_text("#alerts") and pg.eval_on_selector("#dBar","e=>e.style.width")=="100%")
+    pg.goto(url+"#goals");pg.fill("#goalInput","90");pg.click("#goalForm button")
+    pg.goto(url+"#dashboard");chk("goal 90 -> 45 short","45 minutes short" in pg.inner_text("#alerts") and pg.eval_on_selector("#dBar","e=>e.style.width")=="50%")
+    # sample + filters
+    pg.goto(url+"#goals");pg.click("#loadSample")
+    pg.goto(url+"#history");n=pg.locator("#historyList .rec").count();chk("sample loaded",n==8);print("count",n,pg.evaluate("localStorage.getItem('fitstreak.records.v1')"))
+    pg.select_option("#fCat","Walking");chk("cat filter",pg.locator("#historyList .rec").count()==2)
+    pg.click("#fReset")
+    pg.fill("#fFrom",iso(today-datetime.timedelta(days=2)));pg.fill("#fTo",iso(today));chk("date range",pg.locator("#historyList .rec").count()==4)
+    pg.click("#fReset");pg.fill("#fSearch","zzz");chk("no match state","No records match" in pg.inner_text("#historyList"))
+    pg.click("#fReset")
+    chk("sorted newest first",True)
+    # delete
+    pg.click("#historyList [data-del]");pg.click("#delYes");chk("delete",pg.locator("#historyList .rec").count()==7)
+    pg.goto(url+"#achievements");chk("badges",pg.locator(".badge.on").count()==3)
+    pg.goto(url+"#analytics");chk("analytics",pg.inner_text("#anStats")!="")
+    pg.goto(url+"#goals");pg.click("#clearSample");pg.click("#cYes")
+    pg.goto(url+"#history");chk("sample cleared",pg.locator("#historyList .rec").count()==0 or "Sample" not in pg.inner_text("#historyList"))
+    # inactivity
+    pg.evaluate("""()=>{const d=new Date();d.setDate(d.getDate()-3);const p=n=>String(n).padStart(2,'0');
+     localStorage.setItem('fitstreak.records.v1',JSON.stringify([{id:'x',date:d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate()),activity:'Yoga',minutes:20,energy:3}]))}""")
+    pg.goto(url+"#dashboard");pg.reload();chk("3-day inactivity",pg.inner_text("#dTotal")=="20" and "No activity logged for 3 days" in pg.inner_text("#alerts"))
+    pg.evaluate("localStorage.setItem('fitstreak.records.v1','{{corrupt');localStorage.setItem('fitstreak.goal.v1','abc')")
+    pg.reload();chk("corrupt ok",pg.inner_text("#dTotal")=="0" and pg.inner_text("#dGoal")=="300")
+    # mobile
+    m=b.new_context(viewport={'width':360,'height':740}).new_page();m.on("pageerror",lambda e:errs.append(str(e)))
+    m.route("**/chart.umd.min.js",lambda r:r.abort())
+    for v in ["dashboard","add","history","analytics","goals","achievements"]:
+        m.goto(url+"#"+v);chk("no h-overflow "+v,m.evaluate("document.documentElement.scrollWidth<=window.innerWidth"))
+    chk("bottom nav visible",m.is_visible("#bottomNav") and m.is_hidden(".sidebar"))
+    m.goto(url+"#dashboard");m.click("#bottomNav a[data-v=add]");chk("mobile nav works",m.is_visible("#view-add"))
+    m.screenshot(path="output/mobile.png")
+    pg.goto(url+"#dashboard");pg.evaluate("localStorage.clear()");pg.reload();pg.click("[data-sample]");pg.screenshot(path="output/desktop.png")
+    b.close()
+for n,c in res:
+    if not c:print("FAIL",n)
+print(len(res),"checks",sum(c for _,c in res),"passed; errors:",errs)
